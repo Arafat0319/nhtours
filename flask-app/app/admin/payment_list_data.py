@@ -108,18 +108,54 @@ def _filter_by_schedule_status(group, status_filter):
 
 
 def _attach_payments_and_sub_items(groups, payments_map, *, covered_ids=None):
-    from app.payments import payment_is_payoff
+    from app.payments import (
+        find_orphan_initial_payment_for_deposit,
+        payment_is_payoff,
+    )
 
     covered_ids = covered_ids or set()
     for group in groups:
         deposit = group.get('deposit')
         if deposit:
-            deposit_payments = payments_map.get(deposit.id, [])
+            deposit_payments = list(payments_map.get(deposit.id, []) or [])
             # 优先 succeeded 的 Payment，避免挂到 pending PI
             deposit_payment = next(
                 (p for p in deposit_payments if (p.status or '') == 'succeeded'),
                 deposit_payments[0] if deposit_payments else None,
             )
+            booking = group.get('booking') or getattr(deposit, 'booking', None)
+            # 老单首笔未写 installment_payment_id：回退匹配孤儿 initial Payment
+            if not deposit_payment and booking:
+                orphan = find_orphan_initial_payment_for_deposit(
+                    booking, deposit=deposit
+                )
+                if orphan:
+                    deposit_payment = orphan
+                    payments_map.setdefault(deposit.id, []).append(orphan)
+            # 同单重复 #0：姊妹定金行已挂链时，本行共用该 Payment（View 可用）
+            if not deposit_payment and booking:
+                from app.models import InstallmentPayment, Payment
+
+                sibling_ids = [
+                    r.id
+                    for r in InstallmentPayment.query.filter(
+                        InstallmentPayment.booking_id == booking.id,
+                        InstallmentPayment.installment_number == 0,
+                        InstallmentPayment.id != deposit.id,
+                    ).all()
+                ]
+                if sibling_ids:
+                    sib_pay = (
+                        Payment.query.filter(
+                            Payment.installment_payment_id.in_(sibling_ids),
+                            Payment.status.in_(('succeeded', 'partially_refunded')),
+                        )
+                        .order_by(Payment.id.asc())
+                        .first()
+                    )
+                    if sib_pay:
+                        deposit_payment = sib_pay
+                        payments_map.setdefault(deposit.id, []).append(sib_pay)
             group['deposit_payment'] = deposit_payment
             group['deposit_display_status'] = _line_display_status(
                 deposit, deposit_payment, covered_by_catch_up=deposit.id in covered_ids

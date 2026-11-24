@@ -1204,37 +1204,164 @@ def reopen_installments_for_refunded_payment(payment):
     return n
 
 
-def link_initial_payment_to_deposit_installment(booking, payment):
+def _payment_meta_dict(payment):
+    meta = getattr(payment, 'payment_metadata', None)
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def is_orphan_initial_payment_candidate(payment):
+    """
+    可挂到定金 #0 的「首笔」孤儿：无 installment 挂链、已成功/部分退，
+    且不是分期/结清/附加项/Auto Pay 续扣。
+    """
+    if not payment:
+        return False
+    if getattr(payment, 'installment_payment_id', None):
+        return False
+    if (payment.status or '') not in ('succeeded', 'partially_refunded'):
+        return False
+    meta = _payment_meta_dict(payment)
+    if meta.get('voided_attempt') or meta.get('hidden_from_admin_history'):
+        return False
+    step = (meta.get('payment_step') or '').strip().lower()
+    if step in ('installment', 'payoff', 'addon'):
+        return False
+    flow = (meta.get('payment_flow') or '').strip().lower()
+    # Auto Pay / 分期链接续扣不应挂到定金行
+    if flow in ('auto_pay', 'installment'):
+        return False
+    return True
+
+
+def find_orphan_initial_payment_for_deposit(booking, deposit=None):
+    """
+    为定金分期找未挂链的首笔成功 Payment（最早优先；initial/deposit 步优先）。
+    若定金行已有成功挂链则返回 None。
+    """
+    from app.models import InstallmentPayment, Payment
+
+    if not booking:
+        return None
+    deposit = deposit or InstallmentPayment.query.filter_by(
+        booking_id=booking.id, installment_number=0
+    ).first()
+    if not deposit:
+        return None
+    already = (
+        Payment.query.filter(
+            Payment.installment_payment_id == deposit.id,
+            Payment.status.in_(('succeeded', 'partially_refunded')),
+        )
+        .order_by(Payment.id.asc())
+        .first()
+    )
+    if already:
+        return None
+
+    pays = (
+        Payment.query.filter(
+            Payment.booking_id == booking.id,
+            Payment.installment_payment_id.is_(None),
+            Payment.status.in_(('succeeded', 'partially_refunded')),
+        )
+        .order_by(Payment.id.asc())
+        .all()
+    )
+    candidates = [p for p in pays if is_orphan_initial_payment_candidate(p)]
+    if not candidates:
+        return None
+
+    def _rank(p):
+        meta = _payment_meta_dict(p)
+        step = (meta.get('payment_step') or '').strip().lower()
+        flow = (meta.get('payment_flow') or '').strip().lower()
+        score = 0
+        if step in ('initial', 'deposit'):
+            score += 20
+        if flow in ('payment_intent', ''):
+            score += 5
+        # 金额接近定金时略优先
+        try:
+            if deposit.amount is not None and p.base_amount_cents is not None:
+                if abs(int(p.base_amount_cents) - int(round(float(deposit.amount) * 100))) <= 1:
+                    score += 10
+            elif deposit.amount is not None and p.amount is not None:
+                if abs(float(p.amount) - float(deposit.amount)) < 0.02:
+                    score += 5
+        except (TypeError, ValueError):
+            pass
+        return (-score, p.id or 0)
+
+    candidates.sort(key=_rank)
+    return candidates[0]
+
+
+def link_initial_payment_to_deposit_installment(booking, payment, deposit=None):
     """
     报名首笔 Payment 挂到 installment #0，并在 metadata 记下含在首付里的 catch-up 期。
     不把同一 PI 写到多行 installment.payment_intent_id（该列唯一）。
+    若同单有多条 #0，可传入 deposit= 指定目标行。
     """
     from app.models import InstallmentPayment
 
     if not booking or not payment:
         return False
-    meta = dict(payment.payment_metadata or {}) if isinstance(
-        payment.payment_metadata, dict
-    ) else {}
+    meta = _payment_meta_dict(payment)
     step = (meta.get('payment_step') or '').strip().lower()
     if step in ('installment', 'payoff', 'addon'):
         return False
-    deposit = (
-        InstallmentPayment.query.filter_by(
-            booking_id=booking.id, installment_number=0
-        ).first()
-    )
+    flow = (meta.get('payment_flow') or '').strip().lower()
+    if flow in ('auto_pay', 'installment'):
+        return False
+    if deposit is None:
+        zeros = (
+            InstallmentPayment.query.filter_by(
+                booking_id=booking.id, installment_number=0
+            )
+            .order_by(InstallmentPayment.id.asc())
+            .all()
+        )
+        deposit = _prefer_deposit_row(zeros, orphan=payment)
     if not deposit:
         return False
-    changed = False
+    # 定金已挂其它成功付款时，勿抢挂
     if not getattr(payment, 'installment_payment_id', None):
+        from app.models import Payment as PaymentModel
+
+        other = (
+            PaymentModel.query.filter(
+                PaymentModel.installment_payment_id == deposit.id,
+                PaymentModel.status.in_(('succeeded', 'partially_refunded')),
+                PaymentModel.id != getattr(payment, 'id', None),
+            )
+            .first()
+        )
+        if other:
+            return False
+    changed = False
+    if getattr(payment, 'installment_payment_id', None) != deposit.id:
         payment.installment_payment_id = deposit.id
         changed = True
     pi = getattr(payment, 'stripe_payment_intent_id', None)
     if pi and not getattr(deposit, 'payment_intent_id', None):
-        deposit.payment_intent_id = pi
-        changed = True
+        clash = InstallmentPayment.query.filter(
+            InstallmentPayment.payment_intent_id == pi,
+            InstallmentPayment.id != deposit.id,
+        ).first()
+        if not clash:
+            deposit.payment_intent_id = pi
+            changed = True
     ids = parse_catch_up_ids(meta)
+    # 同单多条 #0（脏数据/多人定金拆行）一并记入 catch_up，便于覆盖判定
+    zero_rows = (
+        InstallmentPayment.query.filter_by(
+            booking_id=booking.id, installment_number=0
+        ).all()
+    )
+    for z in zero_rows:
+        if z.id not in ids:
+            ids.append(z.id)
+            changed = True
     if deposit.id not in ids:
         ids.append(deposit.id)
         changed = True
@@ -1252,7 +1379,143 @@ def link_initial_payment_to_deposit_installment(booking, payment):
         if not step:
             meta['payment_step'] = 'initial'
         payment.payment_metadata = meta
+        changed = True
     return changed
+
+
+def _prefer_deposit_row(deposits, orphan=None):
+    """同一 booking 多条 #0 时选一条挂链：已 paid 优先，金额贴近孤儿，再最低 id。"""
+    if not deposits:
+        return None
+    if len(deposits) == 1:
+        return deposits[0]
+
+    def _score(d):
+        score = 0
+        if (d.status or '') == 'paid':
+            score += 50
+        if orphan is not None and d.amount is not None:
+            try:
+                if orphan.base_amount_cents is not None:
+                    if abs(int(orphan.base_amount_cents) - int(round(float(d.amount) * 100))) <= 1:
+                        score += 20
+                elif orphan.amount is not None and abs(float(orphan.amount) - float(d.amount)) < 0.02:
+                    score += 15
+            except (TypeError, ValueError):
+                pass
+        return (-score, d.id or 0)
+
+    return sorted(deposits, key=_score)[0]
+
+
+def backfill_orphan_deposit_payment_links(*, dry_run=True, booking_ids=None):
+    """
+    全库（或指定 booking）扫描：定金 #0 无成功挂链、但有孤儿首笔 → 调用
+    link_initial_payment_to_deposit_installment。
+    同一 booking 若有多条 #0，只挂首选行，并记 duplicate_deposit_zero。
+    返回 {linked, skipped_no_orphan, skipped_already, duplicate_deposit_zero, errors}.
+    """
+    from collections import defaultdict
+
+    from app.models import Booking, InstallmentPayment, Payment
+
+    q = InstallmentPayment.query.filter_by(installment_number=0)
+    if booking_ids:
+        q = q.filter(InstallmentPayment.booking_id.in_(list(booking_ids)))
+    deposits = q.order_by(
+        InstallmentPayment.booking_id.asc(), InstallmentPayment.id.asc()
+    ).all()
+
+    by_booking = defaultdict(list)
+    for deposit in deposits:
+        by_booking[deposit.booking_id].append(deposit)
+
+    report = {
+        'linked': [],
+        'skipped_already': [],
+        'skipped_no_orphan': [],
+        'duplicate_deposit_zero': [],
+        'errors': [],
+    }
+    for booking_id, dep_rows in by_booking.items():
+        booking = Booking.query.get(booking_id)
+        if not booking or (booking.status or '') == 'cancelled':
+            continue
+        if len(dep_rows) > 1:
+            report['duplicate_deposit_zero'].append(
+                {
+                    'order': booking.order_number,
+                    'booking_id': booking.id,
+                    'deposit_ids': [d.id for d in dep_rows],
+                    'statuses': [d.status for d in dep_rows],
+                }
+            )
+
+        # 任一 #0 已有成功挂链 → 整单跳过（不抢挂到其它重复 #0）
+        already_pay = None
+        already_dep = None
+        for deposit in dep_rows:
+            existing = (
+                Payment.query.filter(
+                    Payment.installment_payment_id == deposit.id,
+                    Payment.status.in_(('succeeded', 'partially_refunded')),
+                )
+                .first()
+            )
+            if existing:
+                already_pay = existing
+                already_dep = deposit
+                break
+        if already_pay:
+            report['skipped_already'].append(
+                {
+                    'order': booking.order_number,
+                    'booking_id': booking.id,
+                    'deposit_id': already_dep.id,
+                    'payment_id': already_pay.id,
+                }
+            )
+            continue
+
+        orphan = find_orphan_initial_payment_for_deposit(booking, deposit=dep_rows[0])
+        if not orphan:
+            paid_rows = [d for d in dep_rows if (d.status or '') == 'paid']
+            if paid_rows:
+                report['skipped_no_orphan'].append(
+                    {
+                        'order': booking.order_number,
+                        'booking_id': booking.id,
+                        'deposit_ids': [d.id for d in paid_rows],
+                        'deposit_status': 'paid',
+                        'deposit_amount': paid_rows[0].amount,
+                    }
+                )
+            continue
+
+        deposit = _prefer_deposit_row(dep_rows, orphan=orphan)
+        row = {
+            'order': booking.order_number,
+            'booking_id': booking.id,
+            'deposit_id': deposit.id,
+            'payment_id': orphan.id,
+            'amount': orphan.amount,
+            'brand': orphan.brand,
+            'duplicate_zeros': len(dep_rows) > 1,
+        }
+        try:
+            if dry_run:
+                report['linked'].append({**row, 'dry_run': True})
+                continue
+            ok = link_initial_payment_to_deposit_installment(
+                booking, orphan, deposit=deposit
+            )
+            if ok:
+                report['linked'].append({**row, 'dry_run': False})
+            else:
+                report['errors'].append({**row, 'error': 'link_returned_false'})
+        except Exception as e:
+            report['errors'].append({**row, 'error': str(e)})
+    return report
 
 
 # Manage Payment History：隐藏未成交尝试，避免与成功收款并列误导管理员

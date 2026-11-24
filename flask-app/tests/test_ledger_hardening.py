@@ -4,7 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.payments import (
+    backfill_orphan_deposit_payment_links,
     booking_manual_status_edit_error,
+    find_orphan_initial_payment_for_deposit,
+    is_orphan_initial_payment_candidate,
     link_initial_payment_to_deposit_installment,
     reopen_installments_for_refunded_payment,
 )
@@ -108,7 +111,84 @@ def test_link_initial_payment_sets_deposit_and_catch_up_ids(app):
             db.session.commit()
 
 
+def test_find_orphan_skips_auto_pay_and_prefers_initial(app):
+    from app import db
+    from app.models import Booking, InstallmentPayment, Payment
+
+    with app.app_context():
+        booking = Booking.query.filter(Booking.status != "cancelled").first()
+        if not booking:
+            return
+        deposit = InstallmentPayment.query.filter_by(
+            booking_id=booking.id, installment_number=0
+        ).first()
+        created = []
+        if not deposit:
+            deposit = InstallmentPayment(
+                booking_id=booking.id,
+                installment_number=0,
+                amount=100.0,
+                due_date=date.today(),
+                status="paid",
+                paid_at=datetime.utcnow(),
+            )
+            db.session.add(deposit)
+            db.session.flush()
+            created.append(deposit)
+        # Ensure no existing succeeded link on this deposit for the test window
+        prior_links = list(
+            Payment.query.filter(
+                Payment.installment_payment_id == deposit.id,
+                Payment.status.in_(("succeeded", "partially_refunded")),
+            ).all()
+        )
+        for p in prior_links:
+            p._prev_inst = p.installment_payment_id
+            p.installment_payment_id = None
+        auto_pay = Payment(
+            booking_id=booking.id,
+            client_id=booking.client_id,
+            trip_id=booking.trip_id,
+            amount=50.0,
+            status="succeeded",
+            currency="usd",
+            stripe_payment_intent_id=f"pi_orphan_ap_{id(booking)}",
+            payment_metadata={"payment_flow": "auto_pay", "payment_step": "installment"},
+        )
+        initial = Payment(
+            booking_id=booking.id,
+            client_id=booking.client_id,
+            trip_id=booking.trip_id,
+            amount=100.0,
+            status="succeeded",
+            currency="usd",
+            stripe_payment_intent_id=f"pi_orphan_init_{id(booking)}",
+            base_amount_cents=10000,
+            payment_metadata={"payment_flow": "payment_intent", "payment_step": "initial"},
+        )
+        db.session.add_all([auto_pay, initial])
+        db.session.flush()
+        created.extend([auto_pay, initial])
+        try:
+            assert is_orphan_initial_payment_candidate(auto_pay) is False
+            assert is_orphan_initial_payment_candidate(initial) is True
+            found = find_orphan_initial_payment_for_deposit(booking, deposit=deposit)
+            assert found is not None and found.id == initial.id
+            report = backfill_orphan_deposit_payment_links(
+                dry_run=False, booking_ids=[booking.id]
+            )
+            assert any(r.get("payment_id") == initial.id for r in report["linked"])
+            assert initial.installment_payment_id == deposit.id
+        finally:
+            for p in prior_links:
+                p.installment_payment_id = getattr(p, "_prev_inst", None)
+            for row in created:
+                db.session.delete(row)
+            db.session.commit()
+
+
 def test_full_refund_reopens_covered_installment(app):
+
     from app import db
     from app.models import Booking, InstallmentPayment, Payment
     from app.payments import apply_refund_to_ledger
