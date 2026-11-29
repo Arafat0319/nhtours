@@ -111,7 +111,33 @@ def test_link_initial_payment_sets_deposit_and_catch_up_ids(app):
             db.session.commit()
 
 
+def test_amount_due_after_refund_reopen_includes_unpaid_schedule():
+    """退款降低 paid 且仍有 pending 分期时，due 不能因再减 refunded 变成 0。"""
+    from app.payments import calculate_booking_total
+
+    booking = SimpleNamespace(
+        id=912001,
+        amount_paid=1345.0,
+        discount_amount=0.0,
+        booking_packages=SimpleNamespace(all=lambda: []),
+        addons=SimpleNamespace(all=lambda: []),
+    )
+    # bypass package totals: patch helpers
+    with patch(
+        "app.payments.booking_signup_subtotal", return_value=2045.0
+    ), patch(
+        "app.payments.booking_manual_addons_subtotal", return_value=0.0
+    ), patch(
+        "app.payments.booking_refunded_total", return_value=700.0
+    ), patch(
+        "app.payments.booking_unpaid_schedule_amount", return_value=700.0
+    ):
+        totals = calculate_booking_total(booking)
+    assert totals["amount_due"] == 700.0
+
+
 def test_find_orphan_skips_auto_pay_and_prefers_initial(app):
+
     from app import db
     from app.models import Booking, InstallmentPayment, Payment
 

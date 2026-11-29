@@ -1324,10 +1324,10 @@ def link_initial_payment_to_deposit_installment(booking, payment, deposit=None):
         deposit = _prefer_deposit_row(zeros, orphan=payment)
     if not deposit:
         return False
+    from app.models import Payment as PaymentModel
+
     # 定金已挂其它成功付款时，勿抢挂
     if not getattr(payment, 'installment_payment_id', None):
-        from app.models import Payment as PaymentModel
-
         other = (
             PaymentModel.query.filter(
                 PaymentModel.installment_payment_id == deposit.id,
@@ -1365,12 +1365,24 @@ def link_initial_payment_to_deposit_installment(booking, payment, deposit=None):
     if deposit.id not in ids:
         ids.append(deposit.id)
         changed = True
+    # 仅把「没有自己独立成功付款」的已付期算进首笔 catch-up
+    # （报名时一笔盖多期）。已有其它 Payment 挂链的期（如后来 Auto Pay）勿写入，
+    # 否则 Payments 列表会把该期标成 Covered / 去掉 View。
     catch_paid = InstallmentPayment.query.filter(
         InstallmentPayment.booking_id == booking.id,
         InstallmentPayment.installment_number > 0,
         InstallmentPayment.status == 'paid',
     ).all()
     for inst in catch_paid:
+        own_pay = (
+            PaymentModel.query.filter(
+                PaymentModel.installment_payment_id == inst.id,
+                PaymentModel.id != getattr(payment, 'id', None),
+                PaymentModel.status.in_(('succeeded', 'partially_refunded')),
+            ).first()
+        )
+        if own_pay:
+            continue
         if inst.id not in ids:
             ids.append(inst.id)
             changed = True
@@ -1710,11 +1722,30 @@ def unpaid_manual_addons_total(booking):
     return round(total, 2)
 
 
+def booking_unpaid_schedule_amount(booking):
+    """
+    分期表仍标 pending/overdue 的金额 + 未付 Manage 后加附加项。
+    全额退款并重开分期后，应用此口径补足 amount_due（避免 paid 已扣退款又减 refunded 把尾款算成 $0）。
+    """
+    from app.models import InstallmentPayment
+
+    if not booking or not getattr(booking, 'id', None):
+        return 0.0
+    rows = (
+        InstallmentPayment.query.filter(
+            InstallmentPayment.booking_id == booking.id,
+            InstallmentPayment.status.in_(('pending', 'overdue')),
+        ).all()
+    )
+    sched = round(sum(float(r.amount or 0.0) for r in rows), 2)
+    return round(sched + unpaid_manual_addons_total(booking), 2)
+
+
 def booking_balance_due(booking, expected=None):
     """
     客户仍应付金额（Balance due）。
-    退款会降低 amount_paid，但不能把已退部分算成「还欠」：
-    due = expected − amount_paid − refunded（≡ expected − 原已收基础额）。
+    善意退款且分期未重开：due = expected − paid − refunded（不把已退再收一遍）。
+    退款后分期已重开未付：至少不低于未付分期/附加项合计（见 booking_unpaid_schedule_amount）。
     """
     if (getattr(booking, 'status', None) or '') == 'cancelled':
         return None
@@ -1723,7 +1754,9 @@ def booking_balance_due(booking, expected=None):
         return round(float(totals.get('amount_due') or 0.0), 2)
     paid = float(booking.amount_paid) if booking.amount_paid is not None else 0.0
     refunded = booking_refunded_total(booking)
-    return round(max(0.0, float(expected) - paid - refunded), 2)
+    accounting = round(max(0.0, float(expected) - paid - refunded), 2)
+    schedule = booking_unpaid_schedule_amount(booking)
+    return round(max(accounting, schedule), 2)
 
 
 def booking_payoff_due(booking):
@@ -2797,8 +2830,11 @@ def calculate_booking_total(booking):
 
     amount_paid = float(booking.amount_paid) if booking.amount_paid else 0.0
     amount_refunded = booking_refunded_total(booking)
-    # 已退部分曾计入收款，不能因退款再变成「欠款」
-    amount_due = max(0.0, total - amount_paid - amount_refunded)
+    # 善意退款且未重开分期：减去 refunded，避免把已退再收一遍。
+    # 若分期已重开为未付：schedule 义务仍在，取 max，否则 012 类会出现 due=$0 但仍有 #2 pending。
+    accounting_due = max(0.0, total - amount_paid - amount_refunded)
+    schedule_due = booking_unpaid_schedule_amount(booking)
+    amount_due = round(max(accounting_due, schedule_due), 2)
 
     return {
         'subtotal': subtotal,

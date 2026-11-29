@@ -373,7 +373,6 @@ def charge_installment_via_auto_pay(installment, *, card_only=False):
     """
     from app.payments import (
         booking_has_processing_ach_payment,
-        calculate_booking_total,
         calculate_fee,
         catch_up_amount_cents,
         catch_up_metadata_fields,
@@ -507,17 +506,12 @@ def charge_installment_via_auto_pay(installment, *, card_only=False):
             st,
         )
 
-    try:
-        due = float(calculate_booking_total(booking).get('amount_due') or 0)
-    except Exception:
-        due = 1.0
-    if due <= 0.001:
-        return False, 'already_settled'
-
     summary_items = catch_up_summary_items(installment)
     base_cents = catch_up_amount_cents(installment)
     if base_cents <= 0:
         return False, 'zero_amount'
+    # 不以 calculate_booking_total.amount_due 作为 already_settled：
+    # 退款会降低 amount_paid 又减 refunded，可能把仍有 pending 分期的单算成 due=$0。
 
     if not _stripe_ready():
         return False, 'stripe_not_configured'

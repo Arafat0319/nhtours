@@ -139,17 +139,17 @@ def test_charge_skips_when_disabled_or_ach_or_settled(app):
         with patch("app.auto_pay._stripe_ready", return_value=True):
             with patch("app.payments.installment_has_processing_ach", return_value=False):
                 with patch("app.payments.booking_has_processing_ach_payment", return_value=False):
-                    with patch("app.payments.calculate_booking_total", return_value={"amount_due": 0}):
-                        ok, detail = charge_installment_via_auto_pay(inst)
-    assert ok is False and detail == "already_settled"
+                    with patch("app.payments.catch_up_summary_items", return_value=[]):
+                        with patch("app.payments.catch_up_amount_cents", return_value=0):
+                            ok, detail = charge_installment_via_auto_pay(inst)
+    assert ok is False and detail == "zero_amount"
 
     inst.status = "paid"
     with patch("app.auto_pay.Payment") as P:
         P.query.filter.return_value.order_by.return_value.all.return_value = []
         with patch("app.payments.installment_has_processing_ach", return_value=False):
             with patch("app.payments.booking_has_processing_ach_payment", return_value=False):
-                with patch("app.payments.calculate_booking_total", return_value={"amount_due": 399}):
-                    ok, detail = charge_installment_via_auto_pay(inst)
+                ok, detail = charge_installment_via_auto_pay(inst)
     assert ok is False and detail == "already_settled"
 
 
