@@ -4498,6 +4498,7 @@ def manage_auto_pay(booking_id):
     from app.utils import verify_auto_pay_token, generate_auto_pay_token
     from app.auto_pay import (
         booking_has_installment_plan,
+        customer_may_switch_saved_payment_method,
         disable_auto_pay,
         enable_auto_pay,
         ensure_stripe_customer_for_booking,
@@ -4540,10 +4541,11 @@ def manage_auto_pay(booking_id):
             if decision == 'already_current':
                 flash_message = 'Auto Pay is already on with this payment method.'
                 flash_ok = True
-            elif decision == 'stale_setup_intent':
-                # Old tab / history replay must not overwrite a newer default card.
+            elif decision in ('stale_setup_intent', 'expired_setup_intent'):
+                # Hard rule: only a just-completed new-card entry may change the default.
                 current_app.logger.info(
-                    'Auto Pay ignoring stale SetupIntent return booking=%s si=%s current_pm=%s',
+                    'Auto Pay ignoring %s SetupIntent return booking=%s si=%s current_pm=%s',
+                    decision,
                     booking.id,
                     setup_intent_id,
                     booking.auto_pay_payment_method_id,
@@ -4579,14 +4581,19 @@ def manage_auto_pay(booking_id):
                 flash_message = err or 'Could not turn off Auto Pay.'
         elif action == 'enable':
             pm_id = (request.form.get('payment_method_id') or '').strip()
-            ok, err = enable_auto_pay(booking, pm_id, source='customer')
-            if ok:
-                db.session.commit()
-                flash_message = 'Auto Pay saved.'
-                flash_ok = True
+            may, may_err = customer_may_switch_saved_payment_method(booking, pm_id)
+            if not may:
+                flash_message = may_err or 'Could not change payment method.'
+                flash_ok = False
             else:
-                db.session.rollback()
-                flash_message = err or 'Could not enable Auto Pay.'
+                ok, err = enable_auto_pay(booking, pm_id, source='customer')
+                if ok:
+                    db.session.commit()
+                    flash_message = 'Auto Pay saved.'
+                    flash_ok = True
+                else:
+                    db.session.rollback()
+                    flash_message = err or 'Could not enable Auto Pay.'
 
     customer_id = ensure_stripe_customer_for_booking(booking)
     if customer_id:

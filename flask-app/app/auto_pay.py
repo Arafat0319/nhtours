@@ -231,16 +231,24 @@ def enable_auto_pay(booking, payment_method_id, *, source='customer'):
     return True, None
 
 
-def setup_intent_return_decision(booking, setup_intent):
+# Hard product rule (2026-12-08): Auto Pay default card may change ONLY when the
+# customer just entered a NEW card (fresh SetupIntent) and that return is applied
+# immediately — never from old tabs, email history, replayed redirect URLs, or
+# other side effects. Picking a previously saved card on the form cannot replace
+# an existing default (see manage_auto_pay POST). Admin restore remains an ops exception.
+SETUP_INTENT_RETURN_MAX_AGE_SEC = 60 * 60  # 1 hour
+
+
+def setup_intent_return_decision(booking, setup_intent, *, now=None):
     """
-    Decide whether a Stripe SetupIntent return URL should change Auto Pay defaults.
+    Decide whether a Stripe SetupIntent return URL may set/change Auto Pay default.
 
-    Old browser tabs / history keep ``?setup_intent=…&redirect_status=succeeded`` forever.
-    Replaying them must not overwrite a newer default card (012 Dec-2026: Nov-19 MC
-    redirect re-applied over Nov-21 Amex).
+    Allowed only as the immediate completion of entering a new card:
+    - SetupIntent created within SETUP_INTENT_RETURN_MAX_AGE_SEC
+    - and not older than booking.auto_pay_enabled_at (blocks replay of earlier cards)
 
-    Returns (apply: bool, reason: str).
-    reason is one of: apply | already_current | stale_setup_intent | missing_pm
+    Returns (apply: bool, reason: str):
+    apply | already_current | stale_setup_intent | expired_setup_intent | missing_pm
     """
     pm_id = getattr(setup_intent, 'payment_method', None)
     if pm_id is not None and not isinstance(pm_id, str):
@@ -258,19 +266,50 @@ def setup_intent_return_decision(booking, setup_intent):
         return False, 'already_current'
 
     created_ts = getattr(setup_intent, 'created', None)
+    try:
+        si_created = datetime.utcfromtimestamp(int(created_ts)) if created_ts is not None else None
+    except (TypeError, ValueError, OSError):
+        si_created = None
+
+    now_utc = now or datetime.utcnow()
+    if getattr(now_utc, 'tzinfo', None):
+        now_utc = now_utc.replace(tzinfo=None)
+
+    if si_created is None:
+        # Cannot prove this is a fresh card-entry completion → do not change card.
+        return False, 'expired_setup_intent'
+
+    age_sec = (now_utc - si_created).total_seconds()
+    if age_sec < 0:
+        age_sec = 0
+    if age_sec > SETUP_INTENT_RETURN_MAX_AGE_SEC:
+        return False, 'expired_setup_intent'
+
     enabled_at = getattr(booking, 'auto_pay_enabled_at', None)
-    if created_ts is not None and enabled_at is not None:
-        try:
-            si_created = datetime.utcfromtimestamp(int(created_ts))
-        except (TypeError, ValueError, OSError):
-            si_created = None
-        if si_created is not None:
-            # Compare naive UTC (enabled_at is stored via utcnow()).
-            ea = enabled_at.replace(tzinfo=None) if getattr(enabled_at, 'tzinfo', None) else enabled_at
-            if si_created < ea:
-                return False, 'stale_setup_intent'
+    if enabled_at is not None:
+        ea = enabled_at.replace(tzinfo=None) if getattr(enabled_at, 'tzinfo', None) else enabled_at
+        if si_created < ea:
+            return False, 'stale_setup_intent'
 
     return True, 'apply'
+
+
+def customer_may_switch_saved_payment_method(booking, payment_method_id):
+    """
+    Customer form may enable Auto Pay with a saved PM only when it does not
+    *replace* an existing different default. Changing the default requires
+    entering a new card (SetupIntent), not selecting another saved card.
+    """
+    pm_id = (payment_method_id or '').strip() or None
+    if not pm_id:
+        return False, 'Select a payment method'
+    current = (getattr(booking, 'auto_pay_payment_method_id', None) or '').strip() or None
+    if current and current != pm_id:
+        return False, (
+            'To change your card, enter a new payment method below. '
+            'A previously saved card cannot replace the current default.'
+        )
+    return True, None
 
 
 def disable_auto_pay(booking, *, source='customer'):

@@ -7,8 +7,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
-def test_setup_intent_return_ignores_stale_and_current():
-    from app.auto_pay import setup_intent_return_decision
+def test_setup_intent_return_ignores_stale_expired_and_current():
+    from calendar import timegm
+
+    from app.auto_pay import (
+        customer_may_switch_saved_payment_method,
+        setup_intent_return_decision,
+    )
+
+    def utc_ts(*args):
+        return int(timegm(datetime(*args).timetuple()))
 
     enabled_at = datetime(2026, 11, 21, 16, 40, 22)
     booking = SimpleNamespace(
@@ -16,34 +24,68 @@ def test_setup_intent_return_ignores_stale_and_current():
         auto_pay_payment_method_id="pm_amex",
         auto_pay_enabled_at=enabled_at,
     )
-    # Old MC SetupIntent (Nov 19) must not overwrite Amex enabled Nov 21
+    now = datetime(2026, 12, 3, 7, 3, 53)
+
+    # Old MC SetupIntent replay (012) — expired by age AND older than enabled_at
     stale_si = SimpleNamespace(
         payment_method="pm_mc",
-        created=int(datetime(2026, 11, 19, 2, 5, 39).timestamp()),
+        created=utc_ts(2026, 11, 19, 2, 5, 39),
     )
-    assert setup_intent_return_decision(booking, stale_si) == (False, "stale_setup_intent")
+    assert setup_intent_return_decision(booking, stale_si, now=now) == (
+        False,
+        "expired_setup_intent",
+    )
 
-    # Same PM already current → idempotent
+    # Same PM already current → idempotent (even if SI is old)
     same_si = SimpleNamespace(
         payment_method="pm_amex",
-        created=int(datetime(2026, 11, 21, 16, 40, 22).timestamp()),
+        created=utc_ts(2026, 11, 21, 16, 40, 22),
     )
-    assert setup_intent_return_decision(booking, same_si) == (False, "already_current")
+    assert setup_intent_return_decision(booking, same_si, now=now) == (
+        False,
+        "already_current",
+    )
 
-    # Newer SetupIntent after last enable → apply
-    new_si = SimpleNamespace(
+    # Just-completed new card (SI created 2 min ago, after last enable) → apply
+    fresh_si = SimpleNamespace(
         payment_method="pm_new",
-        created=int(datetime(2026, 12, 3, 7, 0, 0).timestamp()),
+        created=utc_ts(2026, 12, 3, 7, 1, 0),
     )
-    assert setup_intent_return_decision(booking, new_si) == (True, "apply")
+    assert setup_intent_return_decision(booking, fresh_si, now=now) == (True, "apply")
 
-    # First enable (no enabled_at) → apply
-    fresh = SimpleNamespace(
+    # SI after enabled_at but older than 1h → expired
+    hour_old = SimpleNamespace(
+        payment_method="pm_new2",
+        created=utc_ts(2026, 12, 3, 5, 0, 0),
+    )
+    assert setup_intent_return_decision(booking, hour_old, now=now) == (
+        False,
+        "expired_setup_intent",
+    )
+
+    # First enable: ancient bookmark still blocked by max age
+    fresh_booking = SimpleNamespace(
         auto_pay_enabled=False,
         auto_pay_payment_method_id=None,
         auto_pay_enabled_at=None,
     )
-    assert setup_intent_return_decision(fresh, stale_si) == (True, "apply")
+    assert setup_intent_return_decision(fresh_booking, stale_si, now=now) == (
+        False,
+        "expired_setup_intent",
+    )
+    # First enable with just-entered card → apply
+    assert setup_intent_return_decision(fresh_booking, fresh_si, now=now) == (
+        True,
+        "apply",
+    )
+
+    # Saved-card radio cannot replace a different current default
+    ok, err = customer_may_switch_saved_payment_method(booking, "pm_mc")
+    assert ok is False and err and "new payment method" in err.lower()
+    ok, err = customer_may_switch_saved_payment_method(booking, "pm_amex")
+    assert ok is True and err is None
+    ok, err = customer_may_switch_saved_payment_method(fresh_booking, "pm_amex")
+    assert ok is True and err is None
 
 
 def test_enable_disable_auto_pay_helpers(app):
