@@ -4531,11 +4531,29 @@ def manage_auto_pay(booking_id):
     setup_intent_id = request.args.get('setup_intent')
     redirect_status = request.args.get('redirect_status')
     if setup_intent_id and redirect_status == 'succeeded':
+        from app.auto_pay import setup_intent_return_decision
+
         stripe.api_key = current_app.config.get('STRIPE_SECRET_KEY')
         try:
             si = stripe.SetupIntent.retrieve(setup_intent_id)
-            pm_id = si.payment_method if isinstance(si.payment_method, str) else getattr(si.payment_method, 'id', None)
-            if pm_id:
+            apply, decision = setup_intent_return_decision(booking, si)
+            if decision == 'already_current':
+                flash_message = 'Auto Pay is already on with this payment method.'
+                flash_ok = True
+            elif decision == 'stale_setup_intent':
+                # Old tab / history replay must not overwrite a newer default card.
+                current_app.logger.info(
+                    'Auto Pay ignoring stale SetupIntent return booking=%s si=%s current_pm=%s',
+                    booking.id,
+                    setup_intent_id,
+                    booking.auto_pay_payment_method_id,
+                )
+                flash_message = 'Auto Pay is already set up. Your current payment method was kept.'
+                flash_ok = True
+            elif decision == 'missing_pm' or not apply:
+                flash_message = 'Setup completed but no payment method was returned.'
+            else:
+                pm_id = si.payment_method if isinstance(si.payment_method, str) else getattr(si.payment_method, 'id', None)
                 ok, err = enable_auto_pay(booking, pm_id, source='setup_intent')
                 if ok:
                     db.session.commit()
@@ -4544,8 +4562,6 @@ def manage_auto_pay(booking_id):
                 else:
                     db.session.rollback()
                     flash_message = err or 'Could not enable Auto Pay.'
-            else:
-                flash_message = 'Setup completed but no payment method was returned.'
         except Exception as e:
             current_app.logger.error('Auto Pay SetupIntent return failed: %s', e)
             flash_message = 'Could not finish saving your payment method.'

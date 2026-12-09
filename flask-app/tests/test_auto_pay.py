@@ -7,6 +7,45 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+def test_setup_intent_return_ignores_stale_and_current():
+    from app.auto_pay import setup_intent_return_decision
+
+    enabled_at = datetime(2026, 11, 21, 16, 40, 22)
+    booking = SimpleNamespace(
+        auto_pay_enabled=True,
+        auto_pay_payment_method_id="pm_amex",
+        auto_pay_enabled_at=enabled_at,
+    )
+    # Old MC SetupIntent (Nov 19) must not overwrite Amex enabled Nov 21
+    stale_si = SimpleNamespace(
+        payment_method="pm_mc",
+        created=int(datetime(2026, 11, 19, 2, 5, 39).timestamp()),
+    )
+    assert setup_intent_return_decision(booking, stale_si) == (False, "stale_setup_intent")
+
+    # Same PM already current → idempotent
+    same_si = SimpleNamespace(
+        payment_method="pm_amex",
+        created=int(datetime(2026, 11, 21, 16, 40, 22).timestamp()),
+    )
+    assert setup_intent_return_decision(booking, same_si) == (False, "already_current")
+
+    # Newer SetupIntent after last enable → apply
+    new_si = SimpleNamespace(
+        payment_method="pm_new",
+        created=int(datetime(2026, 12, 3, 7, 0, 0).timestamp()),
+    )
+    assert setup_intent_return_decision(booking, new_si) == (True, "apply")
+
+    # First enable (no enabled_at) → apply
+    fresh = SimpleNamespace(
+        auto_pay_enabled=False,
+        auto_pay_payment_method_id=None,
+        auto_pay_enabled_at=None,
+    )
+    assert setup_intent_return_decision(fresh, stale_si) == (True, "apply")
+
+
 def test_enable_disable_auto_pay_helpers(app):
     from app import db
     from app.auto_pay import disable_auto_pay, enable_auto_pay

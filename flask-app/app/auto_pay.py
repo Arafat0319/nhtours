@@ -231,6 +231,48 @@ def enable_auto_pay(booking, payment_method_id, *, source='customer'):
     return True, None
 
 
+def setup_intent_return_decision(booking, setup_intent):
+    """
+    Decide whether a Stripe SetupIntent return URL should change Auto Pay defaults.
+
+    Old browser tabs / history keep ``?setup_intent=…&redirect_status=succeeded`` forever.
+    Replaying them must not overwrite a newer default card (012 Dec-2026: Nov-19 MC
+    redirect re-applied over Nov-21 Amex).
+
+    Returns (apply: bool, reason: str).
+    reason is one of: apply | already_current | stale_setup_intent | missing_pm
+    """
+    pm_id = getattr(setup_intent, 'payment_method', None)
+    if pm_id is not None and not isinstance(pm_id, str):
+        pm_id = getattr(pm_id, 'id', None)
+    pm_id = (pm_id or '').strip() or None
+    if not pm_id:
+        return False, 'missing_pm'
+
+    current_pm = (getattr(booking, 'auto_pay_payment_method_id', None) or '').strip() or None
+    if (
+        current_pm
+        and current_pm == pm_id
+        and bool(getattr(booking, 'auto_pay_enabled', False))
+    ):
+        return False, 'already_current'
+
+    created_ts = getattr(setup_intent, 'created', None)
+    enabled_at = getattr(booking, 'auto_pay_enabled_at', None)
+    if created_ts is not None and enabled_at is not None:
+        try:
+            si_created = datetime.utcfromtimestamp(int(created_ts))
+        except (TypeError, ValueError, OSError):
+            si_created = None
+        if si_created is not None:
+            # Compare naive UTC (enabled_at is stored via utcnow()).
+            ea = enabled_at.replace(tzinfo=None) if getattr(enabled_at, 'tzinfo', None) else enabled_at
+            if si_created < ea:
+                return False, 'stale_setup_intent'
+
+    return True, 'apply'
+
+
 def disable_auto_pay(booking, *, source='customer'):
     """Turn off Auto Pay. Does not commit."""
     if not booking:
