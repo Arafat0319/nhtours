@@ -1934,6 +1934,33 @@ def api_payment_intent():
             Payment.status == 'pending',
             Payment.stripe_payment_intent_id.isnot(None),
         ).first()
+        # 同页拒付后再试：本地可能已标 failed，但 Stripe PI 仍可换卡确认
+        if not payment:
+            for cand in (
+                Payment.query.filter(
+                    Payment.installment_payment_id == installment.id,
+                    Payment.status == 'failed',
+                    Payment.stripe_payment_intent_id.isnot(None),
+                )
+                .order_by(Payment.id.desc())
+                .all()
+            ):
+                live = retrieve_payment_intent(cand.stripe_payment_intent_id)
+                st = getattr(live, 'status', None) if live else None
+                if st in (
+                    'requires_payment_method',
+                    'requires_confirmation',
+                    'requires_action',
+                ):
+                    cand.status = 'pending'
+                    db.session.commit()
+                    payment = cand
+                    current_app.logger.info(
+                        'Revived failed installment Payment id=%s for retry pi=%s',
+                        cand.id,
+                        cand.stripe_payment_intent_id,
+                    )
+                    break
         
         if not payment or not payment.stripe_payment_intent_id:
             return jsonify({

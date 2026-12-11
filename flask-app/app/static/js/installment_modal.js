@@ -382,7 +382,8 @@
 
     if (tryAgainBtn) {
         tryAgainBtn.addEventListener('click', function() {
-            showResult(null);
+            // 拒付后同页换卡：整页重载，走付款页 rebuild（避免沿用已 failed 的 session）
+            window.location.reload();
         });
     }
 
