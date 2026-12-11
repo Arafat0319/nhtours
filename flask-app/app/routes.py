@@ -3680,6 +3680,18 @@ def pay_installment(installment_id):
 
             pi_meta = dict(getattr(payment_intent, 'metadata', None) or {})
             need_rebuild = status in ('canceled',)
+            # 卡拒付后 Stripe 多为 requires_payment_method + last_payment_error，
+            # 本地 Payment 会被标 failed；若继续复用该 PI，/api/payment/quote 只找
+            # pending → 客户看到 payment_intent_not_found（2706ERJP-014）。
+            if not need_rebuild and getattr(payment_intent, 'last_payment_error', None):
+                need_rebuild = True
+            if not need_rebuild:
+                existing_failed = Payment.query.filter_by(
+                    stripe_payment_intent_id=getattr(payment_intent, 'id', None),
+                    status='failed',
+                ).first()
+                if existing_failed:
+                    need_rebuild = True
             if not need_rebuild:
                 stored_base = pi_meta.get('base_amount')
                 stored_ids = (pi_meta.get('catch_up_ids') or '').strip()
@@ -3698,8 +3710,19 @@ def pay_installment(installment_id):
             if need_rebuild:
                 safe_cancel_payment_intent(
                     getattr(payment_intent, 'id', None),
-                    reason=f'catch-up amount mismatch installment {installment.id}',
+                    reason=f'rebuild installment PI {installment.id} (status={status})',
                 )
+                # 旧 failed/空壳行保持 failed；清挂链以便新建 pending Payment
+                for old_pay in Payment.query.filter_by(
+                    stripe_payment_intent_id=getattr(payment_intent, 'id', None),
+                ).all():
+                    if (old_pay.status or '') == 'pending':
+                        old_pay.status = 'failed'
+                        meta = dict(old_pay.payment_metadata or {}) if isinstance(
+                            old_pay.payment_metadata, dict
+                        ) else {}
+                        meta['voided_reason'] = 'installment_pi_rebuild'
+                        old_pay.payment_metadata = meta
                 payment_intent = None
                 installment.payment_intent_id = None
                 installment.payment_link = None
@@ -3811,6 +3834,9 @@ def pay_installment(installment_id):
         payment.base_amount_cents = base_amount_cents
         payment.final_amount_cents = base_amount_cents
         payment.payment_metadata = installment_metadata
+        # 兜底：可重试的 PI 不应继续挂 failed（否则 quote 找不到 pending）
+        if (payment.status or '') == 'failed':
+            payment.status = 'pending'
         db.session.commit()
 
     success_url_same_page = (
