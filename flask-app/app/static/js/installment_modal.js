@@ -117,16 +117,43 @@
     }
 
     var PAYMENT_FAILURE_FALLBACK = 'Your payment could not be completed. Please try again.';
+    var API_ERROR_MESSAGES = {
+        payment_intent_not_found:
+            'We could not start this payment. Please refresh the page or reopen the payment link from your email, then try again.',
+        payment_not_pending:
+            'This payment session is no longer active. Please refresh the page or reopen your payment link.',
+        payment_intent_locked:
+            'This payment is already awaiting bank verification or processing. Please reload the page and do not submit again.',
+        payment_processing:
+            'A bank transfer for this order is already processing. Please wait until it clears before trying again.',
+        no_balance_due: 'There is no balance due on this payment.',
+        installment_not_found: 'We could not find this installment. Please use the payment link from your email.',
+        booking_not_found: 'We could not find this booking. Please use the payment link from your email.',
+        'Quote failed': 'We could not update this payment. Please refresh and try again.',
+        'Payment update failed': 'We could not update this payment. Please refresh and try again.'
+    };
 
     function formatPaymentFailureMessage(errorOrMsg) {
         if (!errorOrMsg) return PAYMENT_FAILURE_FALLBACK;
         if (typeof errorOrMsg === 'string') {
             var s = errorOrMsg.trim();
-            return s || PAYMENT_FAILURE_FALLBACK;
+            if (!s) return PAYMENT_FAILURE_FALLBACK;
+            if (API_ERROR_MESSAGES[s]) return API_ERROR_MESSAGES[s];
+            // 技术码（snake_case）不对客原文展示
+            if (/^[a-z][a-z0-9_]*$/.test(s) && s.indexOf('_') !== -1) {
+                return PAYMENT_FAILURE_FALLBACK;
+            }
+            return s;
         }
         var msg = (errorOrMsg.message && String(errorOrMsg.message).trim()) || '';
-        if (msg) return msg;
-        var code = errorOrMsg.decline_code || errorOrMsg.code;
+        if (msg) {
+            if (API_ERROR_MESSAGES[msg]) return API_ERROR_MESSAGES[msg];
+            if (/^[a-z][a-z0-9_]*$/.test(msg) && msg.indexOf('_') !== -1) {
+                return PAYMENT_FAILURE_FALLBACK;
+            }
+            return msg;
+        }
+        var code = errorOrMsg.decline_code || errorOrMsg.code || errorOrMsg.error;
         var map = {
             insufficient_funds: 'Your card has insufficient funds.',
             expired_card: 'Your card has expired.',
@@ -136,6 +163,7 @@
             processing_error: 'We could not process your card. Please try again.',
             generic_decline: 'Your card was declined. Please try another card or contact your bank.'
         };
+        if (code && API_ERROR_MESSAGES[code]) return API_ERROR_MESSAGES[code];
         return (code && map[code]) || PAYMENT_FAILURE_FALLBACK;
     }
 
@@ -339,7 +367,9 @@
                 body: JSON.stringify(body),
             });
             const result = await response.json();
-            if (!response.ok) throw new Error(result.error || 'Quote failed');
+            if (!response.ok) {
+                throw new Error(result.message || result.error || 'Quote failed');
+            }
             lastQuote = result;
             updateSummary(result);
         } catch (err) {
@@ -418,7 +448,9 @@
                     }),
                 });
                 const result = await res.json();
-                if (!res.ok) throw new Error(result.error || 'Payment update failed');
+                if (!res.ok) {
+                    throw new Error(result.message || result.error || 'Payment update failed');
+                }
 
                 const { error, paymentIntent } = await stripe.confirmPayment({
                     elements,
@@ -460,7 +492,7 @@
                 }
             } catch (err) {
                 showResult('failure', {
-                    message: (err && err.message) || PAYMENT_FAILURE_FALLBACK
+                    message: formatPaymentFailureMessage((err && err.message) || PAYMENT_FAILURE_FALLBACK)
                 });
             } finally {
                 placeOrderBtn.disabled = false;

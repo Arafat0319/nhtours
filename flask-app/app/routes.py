@@ -1763,9 +1763,21 @@ def api_payment_intent():
                     payment_intent_id = candidate.stripe_payment_intent_id
                     break
         if not payment or not payment.stripe_payment_intent_id:
-            return jsonify({'error': 'payment_intent_not_found'}), 404
+            return jsonify({
+                'error': 'payment_intent_not_found',
+                'message': (
+                    'We could not start this payment. Please refresh the page or '
+                    'reopen the payment link from your email, then try again.'
+                ),
+            }), 404
         if payment.status != 'pending':
-            return jsonify({'error': 'payment_not_pending'}), 409
+            return jsonify({
+                'error': 'payment_not_pending',
+                'message': (
+                    'This payment session is no longer active. '
+                    'Please refresh the page or reopen your payment link.'
+                ),
+            }), 409
         payment_intent_id = payment.stripe_payment_intent_id
 
         live_pi = retrieve_payment_intent(payment_intent_id)
@@ -1924,7 +1936,13 @@ def api_payment_intent():
         ).first()
         
         if not payment or not payment.stripe_payment_intent_id:
-            return jsonify({'error': 'payment_intent_not_found'}), 404
+            return jsonify({
+                'error': 'payment_intent_not_found',
+                'message': (
+                    'We could not start this payment. Please refresh the page or '
+                    'reopen the payment link from your email, then try again.'
+                ),
+            }), 404
         
         payment_intent_id = payment.stripe_payment_intent_id
         
@@ -1990,9 +2008,21 @@ def api_payment_intent():
         if not payment:
             payment = payments_query.first()
         if not payment or not payment.stripe_payment_intent_id:
-            return jsonify({'error': 'payment_intent_not_found'}), 404
+            return jsonify({
+                'error': 'payment_intent_not_found',
+                'message': (
+                    'We could not start this payment. Please refresh the page or '
+                    'reopen the payment link from your email, then try again.'
+                ),
+            }), 404
         if payment.status != 'pending':
-            return jsonify({'error': 'payment_not_pending'}), 409
+            return jsonify({
+                'error': 'payment_not_pending',
+                'message': (
+                    'This payment session is no longer active. '
+                    'Please refresh the page or reopen your payment link.'
+                ),
+            }), 409
         payment_intent_id = payment.stripe_payment_intent_id
     
     else:
