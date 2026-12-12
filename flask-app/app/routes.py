@@ -77,6 +77,64 @@ from app.testimonial_data import get_carousel_testimonials
 bp = Blueprint('main', __name__)
 
 
+# 卡拒付后 Stripe 仍可换卡确认的状态（不含微验证 requires_action）
+_RETRYABLE_PI_STATUSES = (
+    'requires_payment_method',
+    'requires_confirmation',
+)
+_LOCKED_PI_STATUSES = (
+    'requires_action',
+    'processing',
+    'succeeded',
+    'canceled',
+)
+
+
+def _payment_intent_locked_response(live_status):
+    return jsonify({
+        'error': 'payment_intent_locked',
+        'message': (
+            'This payment is already awaiting bank verification or processing. '
+            'Please reload the page (do not submit again).'
+        ),
+        'status': live_status,
+    }), 409
+
+
+def _revive_failed_payment_for_retry(payment):
+    """本地 failed 但 Stripe PI 仍可换卡确认时，恢复 pending。"""
+    if not payment or (payment.status or '') != 'failed':
+        return None
+    pi_id = payment.stripe_payment_intent_id
+    if not pi_id:
+        return None
+    live = retrieve_payment_intent(pi_id)
+    st = getattr(live, 'status', None) if live else None
+    if st not in _RETRYABLE_PI_STATUSES:
+        return None
+    payment.status = 'pending'
+    db.session.commit()
+    current_app.logger.info(
+        'Revived failed Payment id=%s for retry pi=%s status=%s',
+        payment.id,
+        pi_id,
+        st,
+    )
+    return payment
+
+
+def _safe_site_retry_path(raw):
+    """付款等待页 Try again：只允许本站相对路径，防止开放重定向。"""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text.startswith('/') or text.startswith('//'):
+        return None
+    if '\\' in text or '\n' in text or '\r' in text:
+        return None
+    return text
+
+
 def _stripe_intent_as_dict(intent, fallback_id=None):
     """Stripe PaymentIntent → dict（供 processing webhook 回退同步）。"""
     if isinstance(intent, dict):
@@ -573,105 +631,25 @@ def trip_detail(slug):
                 preview_booking_failure=bool(
                     current_app.debug and request.args.get('preview_booking_failure') == '1'
                 ))
-        # 使用 buyer_email 作为主要邮箱（优先于兼容字段 email）
-        buyer_email = form.buyer_email.data or form.email.data
-        
-        # 查找现有客户或创建新客户
-        client = Client.query.filter_by(email=buyer_email).first()
-        if not client:
-            # 使用 buyer 信息创建 Client
-            client = Client(
-                name=f"{form.buyer_first_name.data} {form.buyer_last_name.data}".strip() or form.name.data,
-                first_name=form.buyer_first_name.data,
-                last_name=form.buyer_last_name.data,
-                email=buyer_email,
-                phone=form.buyer_phone.data or form.phone.data,
-                address=form.buyer_address.data,
-                city=form.buyer_city.data,
-                state=form.buyer_state.data,
-                zip_code=form.buyer_zip_code.data,
-                country=form.buyer_country.data
-            )
-            db.session.add(client)
-        else:
-            # 更新现有客户信息
-            client.name = f"{form.buyer_first_name.data} {form.buyer_last_name.data}".strip() or client.name
-            client.first_name = form.buyer_first_name.data or client.first_name
-            client.last_name = form.buyer_last_name.data or client.last_name
-            client.phone = form.buyer_phone.data or form.phone.data or client.phone
-            if form.buyer_address.data:
-                client.address = form.buyer_address.data
-            if form.buyer_city.data:
-                client.city = form.buyer_city.data
-            if form.buyer_state.data:
-                client.state = form.buyer_state.data
-            if form.buyer_zip_code.data:
-                client.zip_code = form.buyer_zip_code.data
-            if form.buyer_country.data:
-                client.country = form.buyer_country.data
-        db.session.flush()
-        
-        # 创建 Booking 记录（包含完整的 Buyer Info）
-        booking = Booking(
-            trip_id=trip.id,
-            client_id=client.id,
-            status='pending',
-            passenger_count=1,  # 默认值，后续可以根据实际参与者数量更新
-            amount_paid=0.0,
-            special_requests=None,  # 不再使用固定字段，特殊需求通过构造器自定义字段收集
-            # Buyer Info 字段
-            buyer_first_name=form.buyer_first_name.data,
-            buyer_last_name=form.buyer_last_name.data,
-            buyer_email=buyer_email,
-            buyer_phone=form.buyer_phone.data or form.phone.data,
-            buyer_address=form.buyer_address.data,
-            buyer_city=form.buyer_city.data,
-            buyer_state=form.buyer_state.data,
-            buyer_zip_code=form.buyer_zip_code.data,
-            buyer_country=form.buyer_country.data,
-            buyer_emergency_contact_name=form.buyer_emergency_contact_name.data,
-            buyer_emergency_contact_phone=form.buyer_emergency_contact_phone.data,
-            buyer_emergency_contact_email=form.buyer_emergency_contact_email.data,
-            buyer_emergency_contact_relationship=form.buyer_emergency_contact_relationship.data,
-            buyer_home_phone=form.buyer_home_phone.data,
-            buyer_work_phone=form.buyer_work_phone.data,
-            buyer_custom_info=json.loads(form.buyer_custom_info.data) if form.buyer_custom_info.data else None
+        # 非 AJAX 旧路径不再无付款建单（Stripe Checkout 已停用；报名须走弹窗 AJAX）
+        flash(
+            'Please use the booking form on this page to reserve and pay. '
+            'If the form does not load, enable JavaScript and refresh.',
+            'error',
         )
-        db.session.add(booking)
-        db.session.flush()
-        from app.order_numbers import assign_order_number
-        assign_order_number(booking, trip=trip)
-        
-        # 创建新的待支付记录（保留用于兼容）
-        payment = Payment(
-            client_id=client.id,
-            trip_id=trip.id,
-            amount=trip.price if trip.price else 0.0,
-            status='pending'
-        )
-        db.session.add(payment)
-        db.session.commit()
-        
-        # 创建 Stripe Checkout Session
-        # 成功和取消的 URL 需要替换为实际部署后的 URL 或使用 url_for 生成
-        # success_url = request.host_url + 'payment/success?session_id={CHECKOUT_SESSION_ID}'
-        # cancel_url = request.host_url + f'{slug}'
-        
-        # session = create_checkout_session(trip, client.email, success_url, cancel_url)
-        
-        # if session:
-            # 记录 Stripe session ID 到 payments 表 (可选，根据 Payment 模型定义)
-            # payment.stripe_charge_id = session.id # 如果模型有这个字段，最好存一下 session id 以便后续校验
-            # 这里 Payment 模型 stripe_charge_id 可能是指 charge id，session id 也可以暂存
-            # 为了简单，我们先不做这一步，或者如果有字段可以利用一下
-            # return redirect(session.url)
-        # else:
-            # 处理创建 session 失败的情况
-            # return "Payment initialization failed", 500
-
-        # MOCK PAYMENT FOR TESTING
-        # flash('测试模式：报名信息已保存，模拟支付成功！')
-        return redirect(url_for('main.booking_success'))
+        return render_template('booking/trip_booking.html',
+            trip=trip, form=form, itinerary_items=itinerary_items,
+            buyer_info_fields=buyer_info_fields, packages=packages, addons=addons,
+            custom_questions=custom_questions, package_spots_available=package_spots_available,
+            publishable_key=current_app.config.get('STRIPE_PUBLISHABLE_KEY'),
+            registration_open=registration_open, registration_date=trip.registration_date,
+            use_experimental_modal=True,
+            preview_booking_success=bool(
+                current_app.debug and request.args.get('preview_booking_success') == '1'
+            ),
+            preview_booking_failure=bool(
+                current_app.debug and request.args.get('preview_booking_failure') == '1'
+            ))
 
     from app import parental_waiver as _pw
     return render_template('booking/trip_booking.html',
@@ -1268,13 +1246,32 @@ def handle_booking_submission(request, trip):
         }), 500
 
 
+def _settle_succeeded_payment_intent(payment_intent):
+    try:
+        handle_payment_intent_succeeded(
+            _stripe_intent_as_dict(
+                payment_intent, getattr(payment_intent, 'id', None)
+            )
+        )
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.warning(
+            'settle succeeded PI failed pi=%s: %s',
+            getattr(payment_intent, 'id', None),
+            e,
+        )
+
+
 def _ensure_booking_payment_intent(booking, payment_plan):
-    # 使用追缴模式计算首付款金额（包括过期分期）
+    """
+    旧式 /booking/payment：复用或重建首付 PI。
+    返回 (payment_intent, base_amount_cents, lock_reason, live_pi)。
+    lock_reason: None | 'already_paid' | 'processing' | 'requires_action'
+    """
     initial_payment_info = calculate_initial_payment_amount(booking, payment_plan)
     base_amount = initial_payment_info['initial_amount']
     base_amount_cents = int(round(base_amount * 100))
-    
-    # 记录追缴模式的详细信息（用于调试）
+
     if initial_payment_info.get('overdue_installments', 0) > 0:
         current_app.logger.info(
             f"Catch-up mode applied for booking {booking.id}: "
@@ -1284,61 +1281,93 @@ def _ensure_booking_payment_intent(booking, payment_plan):
             f"total_initial={base_amount}"
         )
 
-    payment = Payment.query.filter(
-        Payment.booking_id == booking.id,
-        Payment.status == 'pending',
-        Payment.stripe_payment_intent_id.isnot(None),
-    ).order_by(Payment.created_at.desc()).first()
+    candidates = (
+        Payment.query.filter(
+            Payment.booking_id == booking.id,
+            Payment.stripe_payment_intent_id.isnot(None),
+            Payment.status.in_(('pending', 'failed', 'processing')),
+        )
+        .order_by(Payment.created_at.desc())
+        .all()
+    )
 
-    payment_intent = None
-    if payment and payment.stripe_payment_intent_id:
-        payment_intent = retrieve_payment_intent(payment.stripe_payment_intent_id)
+    for payment in candidates:
+        live = retrieve_payment_intent(payment.stripe_payment_intent_id)
+        if live is None:
+            continue
+        st = getattr(live, 'status', None) or ''
+        if st == 'succeeded':
+            _settle_succeeded_payment_intent(live)
+            return live, base_amount_cents, 'already_paid', live
+        if st == 'processing':
+            _sync_ach_processing_from_pi(getattr(live, 'id', None))
+            return live, base_amount_cents, 'processing', live
+        if st == 'requires_action':
+            return live, base_amount_cents, 'requires_action', live
+        need_rebuild = st == 'canceled' or (
+            st in _RETRYABLE_PI_STATUSES
+            and (
+                getattr(live, 'last_payment_error', None)
+                or (payment.status or '') == 'failed'
+            )
+        )
+        if need_rebuild:
+            safe_cancel_payment_intent(
+                getattr(live, 'id', None),
+                reason=f'rebuild booking payment PI booking={booking.id} status={st}',
+            )
+            if (payment.status or '') == 'pending':
+                payment.status = 'failed'
+            db.session.commit()
+            continue
+        if st in _RETRYABLE_PI_STATUSES or st == 'requires_capture':
+            if (payment.status or '') == 'failed':
+                _revive_failed_payment_for_retry(payment)
+            return live, base_amount_cents, None, live
 
+    initial_payment_info = calculate_initial_payment_amount(booking, payment_plan)
+    checkout_metadata = build_booking_metadata(booking, {
+        'payment_flow': 'payment_intent',
+        'payment_plan': payment_plan,
+        'participants': booking.passenger_count,
+        'source': 'trip_booking',
+        'base_amount': base_amount_cents,
+        'deposit_amount': int(round(initial_payment_info['deposit'] * 100)),
+        'overdue_installments_amount': int(round(initial_payment_info['overdue_installments'] * 100)),
+        'overdue_count': len(initial_payment_info.get('overdue_details', [])),
+    })
+    payment_intent = create_payment_intent(
+        amount=base_amount,
+        currency='usd',
+        metadata=checkout_metadata
+    )
     if not payment_intent:
-        # 获取追缴模式详细信息（用于metadata记录）
-        initial_payment_info = calculate_initial_payment_amount(booking, payment_plan)
-        checkout_metadata = build_booking_metadata(booking, {
-            'payment_flow': 'payment_intent',
-            'payment_plan': payment_plan,
-            'participants': booking.passenger_count,
-            'source': 'trip_booking',
-            'base_amount': base_amount_cents,
-            'deposit_amount': int(round(initial_payment_info['deposit'] * 100)),
-            'overdue_installments_amount': int(round(initial_payment_info['overdue_installments'] * 100)),
-            'overdue_count': len(initial_payment_info.get('overdue_details', [])),
-        })
-        payment_intent = create_payment_intent(
-            amount=base_amount,
-            currency='usd',
-            metadata=checkout_metadata
-        )
-        if not payment_intent:
-            abort(500)
+        abort(500)
 
-        current_app.logger.info(
-            "Payment intent created booking_id=%s pi=%s base=%s plan=%s",
-            booking.id,
-            getattr(payment_intent, 'id', None),
-            base_amount_cents,
-            payment_plan
-        )
+    current_app.logger.info(
+        "Payment intent created booking_id=%s pi=%s base=%s plan=%s",
+        booking.id,
+        getattr(payment_intent, 'id', None),
+        base_amount_cents,
+        payment_plan
+    )
 
-        payment = Payment(
-            booking_id=booking.id,
-            client_id=booking.client_id,
-            trip_id=booking.trip_id,
-            amount=base_amount,
-            stripe_payment_intent_id=getattr(payment_intent, 'id', None),
-            status='pending',
-            currency='usd',
-            payment_metadata=checkout_metadata,
-            base_amount_cents=base_amount_cents,
-            final_amount_cents=base_amount_cents
-        )
-        db.session.add(payment)
-        db.session.commit()
+    payment = Payment(
+        booking_id=booking.id,
+        client_id=booking.client_id,
+        trip_id=booking.trip_id,
+        amount=base_amount,
+        stripe_payment_intent_id=getattr(payment_intent, 'id', None),
+        status='pending',
+        currency='usd',
+        payment_metadata=checkout_metadata,
+        base_amount_cents=base_amount_cents,
+        final_amount_cents=base_amount_cents
+    )
+    db.session.add(payment)
+    db.session.commit()
 
-    return payment_intent, base_amount_cents
+    return payment_intent, base_amount_cents, None, payment_intent
 
 
 @bp.route('/booking/payment/<int:booking_id>')
@@ -1372,12 +1401,64 @@ def booking_payment(booking_id):
                 'amount_cents': amount_cents,
             })
 
-    payment_intent, base_amount_cents = _ensure_booking_payment_intent(booking, payment_plan)
+    if booking_has_processing_ach_payment(booking.id):
+        initial_info = calculate_initial_payment_amount(booking, payment_plan)
+        return render_template(
+            'booking/payment.html',
+            booking=booking,
+            base_amount_cents=int(round(float(initial_info.get('initial_amount') or 0) * 100)),
+            summary_items=summary_items,
+            publishable_key=current_app.config.get('STRIPE_PUBLISHABLE_KEY'),
+            client_secret=None,
+            payment_intent_id=None,
+            success_url=url_for('main.booking_success', booking_id=booking.id, _external=True),
+            payment_plan=payment_plan,
+            payment_mode='booking',
+            payment_step='initial',
+            ach_locked=True,
+        )
+
+    payment_intent, base_amount_cents, lock_reason, live_pi = _ensure_booking_payment_intent(
+        booking, payment_plan
+    )
+    if lock_reason == 'already_paid':
+        return _redirect_already_paid(booking)
     if not payment_intent:
         abort(500)
 
     client_secret = getattr(payment_intent, 'client_secret', None)
     payment_intent_id = getattr(payment_intent, 'id', None)
+    retry_path = request.full_path if request.query_string else request.path
+    if retry_path.endswith('?'):
+        retry_path = retry_path[:-1]
+
+    if lock_reason in ('processing', 'requires_action'):
+        verify_url = (
+            _payment_intent_microdeposit_verify_url(live_pi)
+            if lock_reason == 'requires_action'
+            else None
+        )
+        return render_template(
+            'booking/payment.html',
+            booking=booking,
+            base_amount_cents=base_amount_cents,
+            summary_items=summary_items,
+            publishable_key=current_app.config.get('STRIPE_PUBLISHABLE_KEY'),
+            client_secret=None,
+            payment_intent_id=payment_intent_id,
+            success_url=url_for(
+                'main.payment_pending',
+                booking_id=booking.id,
+                payment_intent_id=payment_intent_id,
+                retry_url=retry_path,
+                _external=True,
+            ),
+            payment_plan=payment_plan,
+            payment_mode='booking',
+            payment_step='initial',
+            ach_locked=True,
+            ach_verify_url=verify_url,
+        )
 
     return render_template(
         'booking/payment.html',
@@ -1391,11 +1472,13 @@ def booking_payment(booking_id):
             'main.payment_pending',
             booking_id=booking.id,
             payment_intent_id=payment_intent_id,
+            retry_url=retry_path,
             _external=True
         ),
         payment_plan=payment_plan,
         payment_mode='booking',
         payment_step='initial',
+        ach_locked=False,
     )
 
 
@@ -1762,6 +1845,22 @@ def api_payment_intent():
                     payment = candidate
                     payment_intent_id = candidate.stripe_payment_intent_id
                     break
+        if not payment and ba.stripe_payment_intent_id:
+            for candidate in (
+                Payment.query.filter_by(booking_id=booking.id, status='failed')
+                .order_by(Payment.created_at.desc())
+                .all()
+            ):
+                meta = dict(candidate.payment_metadata or {})
+                if str(meta.get('booking_addon_id') or '') == str(ba.id) or (
+                    candidate.stripe_payment_intent_id == ba.stripe_payment_intent_id
+                ):
+                    payment = _revive_failed_payment_for_retry(candidate)
+                    if payment:
+                        payment_intent_id = payment.stripe_payment_intent_id
+                        break
+        if payment and (payment.status or '') == 'failed':
+            payment = _revive_failed_payment_for_retry(payment) or payment
         if not payment or not payment.stripe_payment_intent_id:
             return jsonify({
                 'error': 'payment_intent_not_found',
@@ -1782,17 +1881,8 @@ def api_payment_intent():
 
         live_pi = retrieve_payment_intent(payment_intent_id)
         live_status = getattr(live_pi, 'status', None) if live_pi else None
-        if live_status in (
-            'requires_action', 'processing', 'succeeded', 'canceled'
-        ):
-            return jsonify({
-                'error': 'payment_intent_locked',
-                'message': (
-                    'This payment is already awaiting bank verification or processing. '
-                    'Please reload the page (do not submit again).'
-                ),
-                'status': live_status,
-            }), 409
+        if live_status in _LOCKED_PI_STATUSES:
+            return _payment_intent_locked_response(live_status)
 
         funding, brand, pm_type = retrieve_payment_method_details(payment_method_id)
         fee_cents = calculate_fee(base_amount_cents, funding, brand)
@@ -1945,21 +2035,8 @@ def api_payment_intent():
                 .order_by(Payment.id.desc())
                 .all()
             ):
-                live = retrieve_payment_intent(cand.stripe_payment_intent_id)
-                st = getattr(live, 'status', None) if live else None
-                if st in (
-                    'requires_payment_method',
-                    'requires_confirmation',
-                    'requires_action',
-                ):
-                    cand.status = 'pending'
-                    db.session.commit()
-                    payment = cand
-                    current_app.logger.info(
-                        'Revived failed installment Payment id=%s for retry pi=%s',
-                        cand.id,
-                        cand.stripe_payment_intent_id,
-                    )
+                payment = _revive_failed_payment_for_retry(cand)
+                if payment:
                     break
         
         if not payment or not payment.stripe_payment_intent_id:
@@ -1972,6 +2049,10 @@ def api_payment_intent():
             }), 404
         
         payment_intent_id = payment.stripe_payment_intent_id
+        live_pi = retrieve_payment_intent(payment_intent_id)
+        live_status = getattr(live_pi, 'status', None) if live_pi else None
+        if live_status in _LOCKED_PI_STATUSES:
+            return _payment_intent_locked_response(live_status)
         
         current_app.logger.info(
             f"Updating Payment Intent for installment_id={installment_id} with catch-up base_amount_cents={base_amount_cents}"
@@ -2034,6 +2115,20 @@ def api_payment_intent():
         # （特别是从分期付款页面切换到 payoff 模式的场景）
         if not payment:
             payment = payments_query.first()
+        if not payment:
+            failed_q = Payment.query.filter(
+                Payment.booking_id == booking.id,
+                Payment.status == 'failed',
+                Payment.stripe_payment_intent_id.isnot(None),
+            ).order_by(Payment.created_at.desc())
+            for candidate in failed_q.all():
+                metadata = candidate.payment_metadata or {}
+                if payment_step and metadata.get('payment_step') not in (payment_step, None, ''):
+                    if metadata.get('payment_step') != payment_step:
+                        continue
+                payment = _revive_failed_payment_for_retry(candidate)
+                if payment:
+                    break
         if not payment or not payment.stripe_payment_intent_id:
             return jsonify({
                 'error': 'payment_intent_not_found',
@@ -2051,6 +2146,10 @@ def api_payment_intent():
                 ),
             }), 409
         payment_intent_id = payment.stripe_payment_intent_id
+        live_pi = retrieve_payment_intent(payment_intent_id)
+        live_status = getattr(live_pi, 'status', None) if live_pi else None
+        if live_status in _LOCKED_PI_STATUSES:
+            return _payment_intent_locked_response(live_status)
     
     else:
         # 这种情况理论上不应该发生（所有参数都为空已在前面检查）
@@ -2850,6 +2949,7 @@ def booking_success():
 def payment_pending():
     booking_id = request.args.get('booking_id', type=int)
     payment_intent_id = request.args.get('payment_intent_id')
+    retry_url = _safe_site_retry_path(request.args.get('retry_url'))
     booking = Booking.query.get(booking_id) if booking_id else None
     # 新流程无 booking_id 时 success_url 为 None；提供首页作为备用链接（体验优化）
     success_url = (
@@ -2862,7 +2962,8 @@ def payment_pending():
         booking=booking,
         booking_id=booking_id,
         payment_intent_id=payment_intent_id,
-        success_url=success_url
+        success_url=success_url,
+        retry_url=retry_url,
     )
 
 
@@ -3699,6 +3800,35 @@ def pay_installment(installment_id):
         # 旧单期 PI / 补齐集合变化 → 取消并重建（已含卡费的 PI 用 metadata.base_amount 比对）
         if payment_intent is not None:
             status = getattr(payment_intent, 'status', None) or ''
+            # ACH 微验证：重开链接也不得再出示付款表
+            if status == 'requires_action':
+                try:
+                    handle_payment_intent_requires_action(
+                        payment_intent if isinstance(payment_intent, dict) else (
+                            payment_intent.to_dict()
+                            if hasattr(payment_intent, 'to_dict')
+                            else payment_intent
+                        )
+                    )
+                except Exception as e:
+                    db.session.rollback()
+                    current_app.logger.warning(
+                        'installment page microdeposit notify failed inst=%s: %s',
+                        installment.id,
+                        e,
+                    )
+                return _render_installment_ach_locked(
+                    booking=booking,
+                    installment=installment,
+                    installment_label=installment_label,
+                    all_installments=all_installments,
+                    base_amount_cents=base_amount_cents,
+                    summary_items=summary_items,
+                    payment_step=payment_step,
+                    token=token,
+                    pi_id=getattr(payment_intent, 'id', None),
+                    proc=None,
+                )
             # 已在 ACH processing：绝不可 cancel/rebuild
             if status == 'processing':
                 _sync_ach_processing_from_pi(getattr(payment_intent, 'id', None))
@@ -4614,6 +4744,17 @@ def manage_auto_pay(booking_id):
 
     setup_intent_id = request.args.get('setup_intent')
     redirect_status = request.args.get('redirect_status')
+    if setup_intent_id and redirect_status and redirect_status != 'succeeded':
+        if redirect_status in ('requires_action', 'processing'):
+            flash_message = (
+                'Your bank still needs to verify this payment method. '
+                'Finish that step, then return to this page. Auto Pay was not changed.'
+            )
+        else:
+            flash_message = (
+                'Could not save this payment method. Please try again or use a different card or bank account.'
+            )
+        flash_ok = False
     if setup_intent_id and redirect_status == 'succeeded':
         from app.auto_pay import setup_intent_return_decision
 
@@ -4761,19 +4902,74 @@ def pay_installment_payoff(installment_id):
 
     payment_intent = None
     existing_payment = None
-    pending_payments = Payment.query.filter(
+    payoff_candidates = Payment.query.filter(
         Payment.booking_id == booking.id,
-        Payment.status == 'pending',
+        Payment.status.in_(('pending', 'failed', 'processing')),
         Payment.stripe_payment_intent_id.isnot(None),
     ).order_by(Payment.created_at.desc()).all()
-    for candidate in pending_payments:
+    for candidate in payoff_candidates:
         metadata = candidate.payment_metadata or {}
-        if metadata.get('payment_step') == 'payoff':
-            existing_payment = candidate
-            break
-
-    if existing_payment and existing_payment.stripe_payment_intent_id:
-        payment_intent = retrieve_payment_intent(existing_payment.stripe_payment_intent_id)
+        if metadata.get('payment_step') != 'payoff':
+            continue
+        live = retrieve_payment_intent(candidate.stripe_payment_intent_id)
+        if live is None:
+            continue
+        st = getattr(live, 'status', None) or ''
+        if st == 'succeeded':
+            _settle_succeeded_payment_intent(live)
+            return _redirect_already_paid(booking, payment_id=candidate.id)
+        if st == 'processing':
+            _sync_ach_processing_from_pi(getattr(live, 'id', None))
+            return redirect(url_for(
+                'main.pay_installment',
+                installment_id=installment.id,
+                token=token,
+            ))
+        if st == 'requires_action':
+            verify_url = _payment_intent_microdeposit_verify_url(live)
+            return render_template(
+                'booking/payment.html',
+                booking=booking,
+                installment=installment,
+                base_amount_cents=remaining_amount_cents,
+                summary_items=summary_items,
+                publishable_key=current_app.config.get('STRIPE_PUBLISHABLE_KEY'),
+                client_secret=None,
+                payment_intent_id=getattr(live, 'id', None),
+                success_url=url_for(
+                    'main.payment_pending',
+                    booking_id=booking.id,
+                    payment_intent_id=getattr(live, 'id', None),
+                    retry_url=request.full_path.rstrip('?'),
+                    _external=True,
+                ),
+                payment_plan='installment',
+                payment_mode='installment_payoff',
+                payment_step='payoff',
+                ach_locked=True,
+                ach_verify_url=verify_url,
+            )
+        need_rebuild = st == 'canceled' or (
+            st in _RETRYABLE_PI_STATUSES
+            and (
+                getattr(live, 'last_payment_error', None)
+                or (candidate.status or '') == 'failed'
+            )
+        )
+        if need_rebuild:
+            safe_cancel_payment_intent(
+                getattr(live, 'id', None),
+                reason=f'rebuild payoff PI booking={booking.id} status={st}',
+            )
+            if (candidate.status or '') == 'pending':
+                candidate.status = 'failed'
+            db.session.commit()
+            continue
+        existing_payment = candidate
+        payment_intent = live
+        if (candidate.status or '') == 'failed':
+            _revive_failed_payment_for_retry(candidate)
+        break
 
     if not payment_intent:
         payoff_metadata = build_booking_metadata(booking, {
@@ -4820,11 +5016,13 @@ def pay_installment_payoff(installment_id):
             'main.payment_pending',
             booking_id=booking.id,
             payment_intent_id=getattr(payment_intent, 'id', None),
+            retry_url=request.full_path.rstrip('?'),
             _external=True
         ),
         payment_plan='installment',
         payment_mode='installment_payoff',
         payment_step='payoff',
+        ach_locked=False,
     )
 
 

@@ -206,7 +206,7 @@
                 confirmParams: { return_url: returnUrl },
             });
             if (error) {
-                msg.textContent = error.message || 'Could not save payment method.';
+                msg.textContent = error.message || 'Could not save payment method. Please try again or use a different card.';
                 msg.classList.remove('hidden');
                 btn.disabled = false;
             }

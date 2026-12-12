@@ -115,14 +115,57 @@ const showPreSubmitError = () => {
     showMessage("Please complete your card details before continuing.");
 };
 
-const showPaymentFailed = (errorOrMsg) => {
-    let text = "Your payment could not be completed. Please try again.";
-    if (typeof errorOrMsg === "string" && errorOrMsg.trim()) {
-        text = errorOrMsg.trim();
-    } else if (errorOrMsg && errorOrMsg.message) {
-        text = String(errorOrMsg.message).trim() || text;
+const PAYMENT_FAILURE_FALLBACK = "Your payment could not be completed. Please try again.";
+const API_ERROR_MESSAGES = {
+    payment_intent_not_found:
+        "We could not start this payment. Please refresh the page or reopen the payment link from your email, then try again.",
+    payment_not_pending:
+        "This payment session is no longer active. Please refresh the page or reopen your payment link.",
+    payment_intent_locked:
+        "This payment is already awaiting bank verification or processing. Please reload the page and do not submit again.",
+    payment_processing:
+        "A bank transfer for this order is already processing. Please wait until it clears before trying again.",
+    payment_intent_update_failed:
+        "We could not update this payment. Please refresh and try again.",
+    addon_not_found: "We could not find this add-on payment. Please use the payment link from your email.",
+    unsupported_payment_step: "We could not start this payment. Please refresh the page and try again.",
+    no_balance_due: "There is no balance due on this payment.",
+    booking_not_found: "We could not find this booking. Please use the payment link from your email.",
+    installment_not_found: "We could not find this installment. Please use the payment link from your email.",
+    "Quote failed": "We could not update this payment. Please refresh and try again.",
+    "Payment update failed": "We could not update this payment. Please refresh and try again.",
+};
+
+const formatPaymentFailureMessage = (errorOrMsg) => {
+    if (!errorOrMsg) return PAYMENT_FAILURE_FALLBACK;
+    if (typeof errorOrMsg === "string") {
+        const s = errorOrMsg.trim();
+        if (!s) return PAYMENT_FAILURE_FALLBACK;
+        if (API_ERROR_MESSAGES[s]) return API_ERROR_MESSAGES[s];
+        if (/^[a-z][a-z0-9_]*$/.test(s) && s.indexOf("_") !== -1) {
+            return PAYMENT_FAILURE_FALLBACK;
+        }
+        return s;
     }
-    showMessage(text);
+    const msg = (errorOrMsg.message && String(errorOrMsg.message).trim()) || "";
+    if (msg) {
+        if (API_ERROR_MESSAGES[msg]) return API_ERROR_MESSAGES[msg];
+        if (/^[a-z][a-z0-9_]*$/.test(msg) && msg.indexOf("_") !== -1) {
+            return PAYMENT_FAILURE_FALLBACK;
+        }
+        return msg;
+    }
+    return PAYMENT_FAILURE_FALLBACK;
+};
+
+const apiErrorText = (result, fallback) => {
+    if (result && result.message) return formatPaymentFailureMessage(result.message);
+    if (result && result.error) return formatPaymentFailureMessage(result.error);
+    return fallback || PAYMENT_FAILURE_FALLBACK;
+};
+
+const showPaymentFailed = (errorOrMsg) => {
+    showMessage(formatPaymentFailureMessage(errorOrMsg));
 };
 
 const clearMessage = () => {
@@ -170,25 +213,13 @@ if (clientSecret && publishableKey) {
         });
     } catch (error) {
         console.error("Failed to initialize Stripe Elements:", error);
-        let errorMsg = "Payment is not ready. Please refresh the page.";
-        if (error.message) {
-            errorMsg += ` Error: ${error.message}`;
-        }
-        showMessage(errorMsg);
+        showMessage("Payment is not ready. Please refresh the page.");
         if (placeOrderButton) {
             placeOrderButton.disabled = true;
         }
     }
 } else {
-    let errorMsg = "Payment is not ready. ";
-    if (!publishableKey) {
-        errorMsg += "Stripe publishable key is missing. ";
-    }
-    if (!clientSecret) {
-        errorMsg += "Payment intent client secret is missing. ";
-    }
-    errorMsg += "Please check your configuration or refresh the page.";
-    showMessage(errorMsg);
+    showMessage("Payment is not ready. Please refresh the page.");
     console.error("Payment initialization failed:", {
         hasPublishableKey: !!publishableKey,
         hasClientSecret: !!clientSecret,
@@ -275,7 +306,7 @@ const requestQuote = async (silent = false) => {
         console.log("Quote response status:", response.status, response.statusText);
         const result = await response.json();
         if (!response.ok) {
-            throw new Error(result.error || "Quote failed");
+            throw new Error(apiErrorText(result, "Quote failed"));
         }
         console.log("Quote received:", result);
         lastQuote = result;
@@ -455,15 +486,16 @@ if (placeOrderButton) {
             });
             const result = await response.json();
             if (!response.ok) {
-                if (result.error === "payment_intent_locked") {
-                    showMessage(
-                        result.message
-                        || "This payment is already in progress. Reloading…"
-                    );
+                if (
+                    result.error === "payment_intent_locked"
+                    || result.error === "payment_not_pending"
+                    || result.error === "payment_intent_not_found"
+                ) {
+                    showMessage(apiErrorText(result, "Please refresh the page and try again."));
                     setTimeout(function () { window.location.reload(); }, 1200);
                     return;
                 }
-                throw new Error(result.error || "Payment update failed");
+                throw new Error(apiErrorText(result, "Payment update failed"));
             }
 
             const { error, paymentIntent } = await stripe.confirmPayment({

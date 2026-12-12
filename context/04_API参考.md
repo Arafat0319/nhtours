@@ -140,7 +140,7 @@
 
 #### POST /api/payment/intent
 
-更新已有 Stripe PaymentIntent 的金额与 metadata（不创建新 PI；首步创建在报名提交 `POST /trips/<slug>` 的 JSON 流程中完成）。前端在用户填写支付方式后、确认支付前调用，用于按卡 / ACH 计算手续费（卡 2.9%，ACH 0）并更新 PI 金额。
+更新已有 Stripe PaymentIntent 的金额与 metadata（不创建新 PI；首步创建在报名提交 `POST /trips/<slug>` 的 JSON 流程中完成）。前端在用户填写支付方式后、确认支付前调用，用于按卡 / ACH 计算手续费（卡 2.9%，ACH 0）并更新 PI 金额。拒付后若本地 Payment 已是 `failed`、但 Stripe 仍为 `requires_payment_method` / `requires_confirmation`，接口会恢复为 `pending` 以便同页换卡；微验证 / processing / 已成功则返回 `payment_intent_locked`。
 
 **请求体**（三选一标识支付对象）:
 

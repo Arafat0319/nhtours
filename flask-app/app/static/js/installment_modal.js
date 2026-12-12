@@ -368,12 +368,12 @@
             });
             const result = await response.json();
             if (!response.ok) {
-                throw new Error(result.message || result.error || 'Quote failed');
+                throw new Error(formatPaymentFailureMessage(result.message || result.error || 'Quote failed'));
             }
             lastQuote = result;
             updateSummary(result);
         } catch (err) {
-            if (!silent) showMessage(err.message || 'Unable to get fee.');
+            if (!silent) showMessage(formatPaymentFailureMessage(err.message || 'Unable to get fee.'));
         } finally {
             quoteInFlight = false;
         }

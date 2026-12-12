@@ -32,6 +32,11 @@
             </div>
             <p class="text-sm text-gray-500 dots">Confirming</p>
             <p id="pending-message" class="text-sm text-gray-500"></p>
+            {% if retry_url %}
+            <p id="pending-retry" class="hidden">
+                <a href="{{ retry_url }}" class="inline-flex items-center justify-center px-6 py-3 border border-gray-300 text-base font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">Try again</a>
+            </p>
+            {% endif %}
         </div>
     </main>
 
@@ -66,7 +71,9 @@
                     return;
                 }
             } else if (data.status === 'failed') {
-                updateMessage('Payment failed. Please try again or use your payment link.');
+                updateMessage('Payment failed. No charge was made. You can try again or use a different card.');
+                var retry = document.getElementById('pending-retry');
+                if (retry) retry.classList.remove('hidden');
                 return;
             } else if (data.status === 'refunded' || data.status === 'partially_refunded') {
                 updateMessage('Payment was refunded. Please contact support if needed.');
@@ -80,6 +87,8 @@
             setTimeout(pollStatus, 2000);
         } else {
             updateMessage('We are still confirming your payment. Please refresh the page in a moment.');
+            var retryWait = document.getElementById('pending-retry');
+            if (retryWait) retryWait.classList.remove('hidden');
         }
     };
 
